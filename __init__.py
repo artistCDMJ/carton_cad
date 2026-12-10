@@ -161,6 +161,369 @@ class KnockoutProperties(bpy.types.PropertyGroup):
         subtype='DISTANCE'
     )
 
+# --------------------------------------------------
+# Utility Functions
+# --------------------------------------------------
+
+def get_armature(mesh_obj):
+    """Find the armature associated with the mesh."""
+
+    armature_name = mesh_obj.get("edge_bone_armature")
+
+    if not armature_name:
+        return None
+
+    armature_obj = bpy.data.objects.get(armature_name)
+
+    if armature_obj and armature_obj.type == 'ARMATURE':
+        return armature_obj
+
+    return None
+
+
+def create_armature(context, mesh_obj):
+    """Create an armature and associate it with the mesh."""
+
+    arm_data = bpy.data.armatures.new("EdgeBone_Armature")
+
+    arm_obj = bpy.data.objects.new(
+        "EdgeBone",
+        arm_data
+    )
+
+    context.collection.objects.link(arm_obj)
+
+    mesh_obj["edge_bone_armature"] = arm_obj.name
+
+    return arm_obj
+
+
+def get_edge_midpoint(edge):
+    """Return the midpoint of a mesh edge."""
+
+    return (
+        edge.verts[0].co +
+        edge.verts[1].co
+    ) * 0.5
+
+
+def activate_armature(context, armature_obj):
+    """Make the armature active and enter Edit Mode."""
+
+    bpy.ops.object.select_all(action='DESELECT')
+
+    armature_obj.select_set(True)
+
+    context.view_layer.objects.active = armature_obj
+
+    bpy.ops.object.mode_set(mode='EDIT')
+
+
+def return_to_mesh(context, mesh_obj):
+    """Return to the original mesh in Edit Mode."""
+
+    if bpy.context.object and bpy.context.object.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+    bpy.ops.object.select_all(action='DESELECT')
+
+    mesh_obj.select_set(True)
+
+    context.view_layer.objects.active = mesh_obj
+
+    bpy.ops.object.mode_set(mode='EDIT')
+
+
+def create_bone(armature_obj, head, tail, parent=None):
+    """Create a bone using armature-local coordinates."""
+
+    bone = armature_obj.data.edit_bones.new("Bone")
+
+    bone.head = head
+    bone.tail = tail
+
+    if parent:
+        bone.parent = parent
+        bone.use_connect = True
+
+    return bone
+
+# --------------------------------------------------
+# OPERATOR 1: Generate Bone
+# --------------------------------------------------
+
+class OBJECT_OT_generate_edge_bone(bpy.types.Operator):
+
+    bl_idname = "object.generate_edge_bone"
+    bl_label = "Generate Bone"
+    bl_description = "Create a bone between two selected edges"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+
+        obj = context.active_object
+
+        return (
+            obj is not None
+            and obj.type == 'MESH'
+            and obj.mode == 'EDIT'
+        )
+
+    def execute(self, context):
+
+        mesh_obj = context.active_object
+
+        bm = bmesh.from_edit_mesh(mesh_obj.data)
+
+        selected_edges = [
+            edge for edge in bm.edges if edge.select
+        ]
+
+        if len(selected_edges) != 2:
+            self.report(
+                {'ERROR'},
+                "Select exactly two edges"
+            )
+            return {'CANCELLED'}
+
+        active_edge = bm.select_history.active
+
+        if not isinstance(active_edge, bmesh.types.BMEdge):
+            self.report(
+                {'ERROR'},
+                "The active element must be an edge"
+            )
+            return {'CANCELLED'}
+
+        if active_edge not in selected_edges:
+            self.report(
+                {'ERROR'},
+                "Active edge must be selected"
+            )
+            return {'CANCELLED'}
+
+        # Determine head and tail edges
+        head_edge = next(
+            edge for edge in selected_edges
+            if edge != active_edge
+        )
+
+        tail_edge = active_edge
+
+        # Calculate edge midpoints in world space
+        head_world = mesh_obj.matrix_world @ get_edge_midpoint(
+            head_edge
+        )
+
+        tail_world = mesh_obj.matrix_world @ get_edge_midpoint(
+            tail_edge
+        )
+
+        if (tail_world - head_world).length < 0.0001:
+            self.report(
+                {'ERROR'},
+                "Bone length is too small"
+            )
+            return {'CANCELLED'}
+
+        # Get or create armature
+        armature_obj = get_armature(mesh_obj)
+
+        # Leave mesh Edit Mode
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+        if armature_obj is None:
+            armature_obj = create_armature(
+                context,
+                mesh_obj
+            )
+
+        # Convert world coordinates to armature local space
+        inverse_matrix = armature_obj.matrix_world.inverted_safe()
+
+        head = inverse_matrix @ head_world
+        tail = inverse_matrix @ tail_world
+
+        # Activate armature
+        activate_armature(context, armature_obj)
+
+        # Create bone
+        bone = create_bone(
+            armature_obj,
+            head,
+            tail
+        )
+
+        latest_name = bone.name
+
+        # Finish armature editing
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+        # Remember latest bone
+        armature_obj["edge_bone_latest"] = latest_name
+
+        # Return to mesh
+        return_to_mesh(context, mesh_obj)
+
+        self.report(
+            {'INFO'},
+            "Bone generated successfully"
+        )
+
+        return {'FINISHED'}
+
+
+# --------------------------------------------------
+# OPERATOR 2: Extend Bone Chain
+# --------------------------------------------------
+
+class OBJECT_OT_extend_edge_bone(bpy.types.Operator):
+
+    bl_idname = "object.extend_edge_bone"
+    bl_label = "Extend Bone Chain"
+    bl_description = "Extend the latest bone to the active mesh edge"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+
+        obj = context.active_object
+
+        return (
+            obj is not None
+            and obj.type == 'MESH'
+            and obj.mode == 'EDIT'
+        )
+
+    def execute(self, context):
+
+        mesh_obj = context.active_object
+
+        # Find existing armature
+        armature_obj = get_armature(mesh_obj)
+
+        if armature_obj is None:
+            self.report(
+                {'ERROR'},
+                "Generate the first bone before extending"
+            )
+            return {'CANCELLED'}
+
+        # Find latest bone
+        latest_name = armature_obj.get("edge_bone_latest")
+
+        if not latest_name:
+            self.report(
+                {'ERROR'},
+                "No previous bone was found"
+            )
+            return {'CANCELLED'}
+
+        # Get selected edge
+        bm = bmesh.from_edit_mesh(mesh_obj.data)
+
+        selected_edges = [
+            edge for edge in bm.edges if edge.select
+        ]
+
+        if len(selected_edges) != 1:
+            self.report(
+                {'ERROR'},
+                "Select exactly one edge to extend the chain"
+            )
+            return {'CANCELLED'}
+
+        active_edge = bm.select_history.active
+
+        if (
+            not isinstance(active_edge, bmesh.types.BMEdge)
+            or active_edge not in selected_edges
+        ):
+            self.report(
+                {'ERROR'},
+                "The selected edge must be active"
+            )
+            return {'CANCELLED'}
+
+        # Calculate new tail position
+        tail_world = mesh_obj.matrix_world @ get_edge_midpoint(
+            active_edge
+        )
+
+        # Leave mesh Edit Mode
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+        # Convert new tail to armature local coordinates
+        inverse_matrix = armature_obj.matrix_world.inverted_safe()
+
+        tail = inverse_matrix @ tail_world
+
+        # Activate armature
+        activate_armature(context, armature_obj)
+
+        # Find previous bone
+        previous_bone = armature_obj.data.edit_bones.get(
+            latest_name
+        )
+
+        if previous_bone is None:
+
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+            return_to_mesh(context, mesh_obj)
+
+            self.report(
+                {'ERROR'},
+                "The latest bone no longer exists"
+            )
+
+            return {'CANCELLED'}
+
+        # New bone head starts at previous bone tail
+        head = previous_bone.tail.copy()
+
+        if (tail - head).length < 0.0001:
+
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+            return_to_mesh(context, mesh_obj)
+
+            self.report(
+                {'ERROR'},
+                "New edge is too close to the previous bone tip"
+            )
+
+            return {'CANCELLED'}
+
+        # Create connected child bone
+        new_bone = create_bone(
+            armature_obj,
+            head,
+            tail,
+            parent=previous_bone
+        )
+
+        latest_name = new_bone.name
+
+        # Finish armature editing
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+        # Update latest bone reference
+        armature_obj["edge_bone_latest"] = latest_name
+
+        # Return to mesh Edit Mode
+        return_to_mesh(context, mesh_obj)
+
+        self.report(
+            {'INFO'},
+            "Bone chain extended successfully"
+        )
+
+        return {'FINISHED'}
+
+
+
 
 
 #_______________________Operator Type
@@ -2056,7 +2419,44 @@ class VIEW3D_PT_knockout_panel(bpy.types.Panel):
         row2.operator("object.tag_as_cutter", icon='FONT_DATA')
 
 
+class VIEW3D_PT_edge_bone_panel(bpy.types.Panel):
 
+    bl_label = "Edge to Bone"
+    bl_idname = "VIEW3D_PT_edge_bone_panel"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "Carton CAD"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+
+        layout = self.layout
+
+        obj = context.active_object
+
+        layout.label(text="Bone Generation")
+
+        layout.separator()
+
+        layout.label(text="Initial Bone:")
+        layout.label(text="Select two edges")
+
+        layout.operator(
+            "object.generate_edge_bone",
+            text="Generate Bone",
+            icon='BONE_DATA'
+        )
+
+        layout.separator()
+
+        layout.label(text="Continue Bone Chain:")
+        layout.label(text="Select one edge")
+
+        layout.operator(
+            "object.extend_edge_bone",
+            text="Extend Bone Chain",
+            icon='CONSTRAINT_BONE'
+        )
 
 
 
@@ -2240,6 +2640,9 @@ classes = [
     CartonCADMirrorProperties,
     CARTON_OT_snap_cursor_set_pivot,
     CARTON_OT_mirror_to_cursor,
+    OBJECT_OT_generate_edge_bone,
+    OBJECT_OT_extend_edge_bone,
+    VIEW3D_PT_edge_bone_panel,
     
     
     
