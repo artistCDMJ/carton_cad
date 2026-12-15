@@ -162,36 +162,35 @@ class KnockoutProperties(bpy.types.PropertyGroup):
     )
 
 # --------------------------------------------------
-# Utility Functions
+# UTILITY FUNCTIONS
 # --------------------------------------------------
 
 def get_armature(mesh_obj):
-    """Find the armature associated with the mesh."""
+    """Find the armature associated with this mesh."""
 
     armature_name = mesh_obj.get("edge_bone_armature")
 
-    if not armature_name:
+    if not isinstance(armature_name, str):
         return None
 
-    armature_obj = bpy.data.objects.get(armature_name)
+    obj = bpy.data.objects.get(armature_name)
 
-    if armature_obj and armature_obj.type == 'ARMATURE':
-        return armature_obj
+    if obj and obj.type == 'ARMATURE':
+        return obj
 
     return None
 
 
 def create_armature(context, mesh_obj):
-    """Create an armature and associate it with the mesh."""
+    """Create and remember a new armature."""
 
     arm_data = bpy.data.armatures.new("EdgeBone_Armature")
-
-    arm_obj = bpy.data.objects.new(
-        "EdgeBone",
-        arm_data
-    )
+    arm_obj = bpy.data.objects.new("EdgeBone", arm_data)
 
     context.collection.objects.link(arm_obj)
+
+    # New armatures start with identity transforms.
+    arm_obj.show_in_front = True
 
     mesh_obj["edge_bone_armature"] = arm_obj.name
 
@@ -199,69 +198,160 @@ def create_armature(context, mesh_obj):
 
 
 def get_edge_midpoint(edge):
-    """Return the midpoint of a mesh edge."""
+    """Midpoint of a BMesh edge, in mesh-local coordinates."""
 
     return (
-        edge.verts[0].co +
-        edge.verts[1].co
+        edge.verts[0].co + edge.verts[1].co
     ) * 0.5
 
 
-def activate_armature(context, armature_obj):
-    """Make the armature active and enter Edit Mode."""
+def get_edge_key(edge):
+    """
+    Remember an edge using its two vertex indices.
+    This survives ordinary Edit/Object mode switching.
+    """
+
+    return sorted([v.index for v in edge.verts])
+
+
+def find_edge_by_key(bm, key):
+    """Find an edge using its saved vertex indices."""
+
+    if key is None or len(key) != 2:
+        return None
+
+    for edge in bm.edges:
+        if get_edge_key(edge) == list(key):
+            return edge
+
+    return None
+
+
+def find_shared_face(edge_a, edge_b):
+    """
+    Return a face containing both edges.
+
+    For safety, require exactly one common face.
+    """
+
+    shared = [
+        face for face in edge_a.link_faces
+        if face in edge_b.link_faces
+    ]
+
+    if len(shared) == 1:
+        return shared[0]
+
+    return None
+
+
+def activate_armature(context, arm_obj):
+    """Switch from Object Mode to armature Edit Mode."""
 
     bpy.ops.object.select_all(action='DESELECT')
 
-    armature_obj.select_set(True)
-
-    context.view_layer.objects.active = armature_obj
+    arm_obj.select_set(True)
+    context.view_layer.objects.active = arm_obj
 
     bpy.ops.object.mode_set(mode='EDIT')
 
 
 def return_to_mesh(context, mesh_obj):
-    """Return to the original mesh in Edit Mode."""
+    """Restore the original mesh to Edit Mode."""
 
-    if bpy.context.object and bpy.context.object.mode != 'OBJECT':
+    if context.object and context.object.mode != 'OBJECT':
         bpy.ops.object.mode_set(mode='OBJECT')
 
     bpy.ops.object.select_all(action='DESELECT')
 
     mesh_obj.select_set(True)
-
     context.view_layer.objects.active = mesh_obj
 
     bpy.ops.object.mode_set(mode='EDIT')
 
 
-def create_bone(armature_obj, head, tail, parent=None):
-    """Create a bone using armature-local coordinates."""
+def create_bone(arm_obj, head, tail, parent=None):
+    """Create a bone in armature-local coordinates."""
 
-    bone = armature_obj.data.edit_bones.new("Bone")
+    bone = arm_obj.data.edit_bones.new("Bone")
 
     bone.head = head
     bone.tail = tail
 
-    if parent:
+    if parent is not None:
         bone.parent = parent
         bone.use_connect = True
 
     return bone
 
+
+def assign_face_weights(mesh_obj, bone_name, vertex_indices):
+    """
+    Create a vertex group matching the bone.
+
+    Assign weight 1.0 to the supplied vertices.
+    Other vertex groups are left unchanged.
+    """
+
+    group = mesh_obj.vertex_groups.get(bone_name)
+
+    if group is None:
+        group = mesh_obj.vertex_groups.new(name=bone_name)
+
+    group.add(
+        list(vertex_indices),
+        1.0,
+        'REPLACE'
+    )
+
+
+def ensure_armature_modifier(mesh_obj, arm_obj):
+    """Create or reuse an Armature modifier."""
+
+    modifier = next(
+        (
+            mod for mod in mesh_obj.modifiers
+            if mod.type == 'ARMATURE'
+            and mod.object == arm_obj
+        ),
+        None
+    )
+
+    if modifier is None:
+        modifier = mesh_obj.modifiers.new(
+            name="Edge Bone Armature",
+            type='ARMATURE'
+        )
+
+    modifier.object = arm_obj
+    modifier.use_vertex_groups = True
+
+    return modifier
+
+
+def save_latest_bone(mesh_obj, arm_obj, bone_name, edge_key):
+    """Remember the last bone and the edge at its tail."""
+
+    mesh_obj["edge_bone_latest"] = bone_name
+    mesh_obj["edge_bone_tail_edge"] = list(edge_key)
+
+    # Keep the earlier addon's latest-bone property too.
+    arm_obj["edge_bone_latest"] = bone_name
+
+
 # --------------------------------------------------
-# OPERATOR 1: Generate Bone
+# OPERATOR 1: GENERATE BONE
 # --------------------------------------------------
 
 class OBJECT_OT_generate_edge_bone(bpy.types.Operator):
 
     bl_idname = "object.generate_edge_bone"
     bl_label = "Generate Bone"
-    bl_description = "Create a bone between two selected edges"
+    bl_description = "Generate a bone and optionally weight its face"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
     def poll(cls, context):
-
         obj = context.active_object
 
         return (
@@ -273,11 +363,13 @@ class OBJECT_OT_generate_edge_bone(bpy.types.Operator):
     def execute(self, context):
 
         mesh_obj = context.active_object
-
         bm = bmesh.from_edit_mesh(mesh_obj.data)
 
+        # Ensure vertex indices are current.
+        bm.verts.index_update()
+
         selected_edges = [
-            edge for edge in bm.edges if edge.select
+            e for e in bm.edges if e.select
         ]
 
         if len(selected_edges) != 2:
@@ -289,35 +381,56 @@ class OBJECT_OT_generate_edge_bone(bpy.types.Operator):
 
         active_edge = bm.select_history.active
 
-        if not isinstance(active_edge, bmesh.types.BMEdge):
+        if (
+            not isinstance(active_edge, bmesh.types.BMEdge)
+            or active_edge not in selected_edges
+        ):
             self.report(
                 {'ERROR'},
-                "The active element must be an edge"
+                "The tail edge must be active"
             )
             return {'CANCELLED'}
 
-        if active_edge not in selected_edges:
-            self.report(
-                {'ERROR'},
-                "Active edge must be selected"
-            )
-            return {'CANCELLED'}
-
-        # Determine head and tail edges
         head_edge = next(
-            edge for edge in selected_edges
-            if edge != active_edge
+            e for e in selected_edges
+            if e != active_edge
         )
 
         tail_edge = active_edge
 
-        # Calculate edge midpoints in world space
-        head_world = mesh_obj.matrix_world @ get_edge_midpoint(
-            head_edge
+        auto_weights = context.scene.edge_bone_auto_weights
+
+        # Identify the panel before changing modes.
+        vertex_indices = []
+
+        if auto_weights:
+
+            target_face = find_shared_face(
+                head_edge,
+                tail_edge
+            )
+
+            if target_face is None:
+                self.report(
+                    {'ERROR'},
+                    "Selected edges must share exactly one face"
+                )
+                return {'CANCELLED'}
+
+            vertex_indices = [
+                v.index for v in target_face.verts
+            ]
+
+        # Save tail edge identity.
+        tail_edge_key = get_edge_key(tail_edge)
+
+        # World-space bone endpoints.
+        head_world = (
+            mesh_obj.matrix_world @ get_edge_midpoint(head_edge)
         )
 
-        tail_world = mesh_obj.matrix_world @ get_edge_midpoint(
-            tail_edge
+        tail_world = (
+            mesh_obj.matrix_world @ get_edge_midpoint(tail_edge)
         )
 
         if (tail_world - head_world).length < 0.0001:
@@ -327,67 +440,76 @@ class OBJECT_OT_generate_edge_bone(bpy.types.Operator):
             )
             return {'CANCELLED'}
 
-        # Get or create armature
-        armature_obj = get_armature(mesh_obj)
+        arm_obj = get_armature(mesh_obj)
 
-        # Leave mesh Edit Mode
+        # Leave mesh Edit Mode.
         bpy.ops.object.mode_set(mode='OBJECT')
 
-        if armature_obj is None:
-            armature_obj = create_armature(
-                context,
-                mesh_obj
-            )
+        if arm_obj is None:
+            arm_obj = create_armature(context, mesh_obj)
 
-        # Convert world coordinates to armature local space
-        inverse_matrix = armature_obj.matrix_world.inverted_safe()
+        # Convert to armature-local coordinates.
+        inverse = arm_obj.matrix_world.inverted_safe()
 
-        head = inverse_matrix @ head_world
-        tail = inverse_matrix @ tail_world
+        head = inverse @ head_world
+        tail = inverse @ tail_world
 
-        # Activate armature
-        activate_armature(context, armature_obj)
+        activate_armature(context, arm_obj)
 
-        # Create bone
         bone = create_bone(
-            armature_obj,
+            arm_obj,
             head,
             tail
         )
 
-        latest_name = bone.name
+        bone_name = bone.name
 
-        # Finish armature editing
         bpy.ops.object.mode_set(mode='OBJECT')
 
-        # Remember latest bone
-        armature_obj["edge_bone_latest"] = latest_name
+        # Assign weights after leaving Edit Mode.
+        if auto_weights:
 
-        # Return to mesh
+            assign_face_weights(
+                mesh_obj,
+                bone_name,
+                vertex_indices
+            )
+
+            ensure_armature_modifier(
+                mesh_obj,
+                arm_obj
+            )
+
+        save_latest_bone(
+            mesh_obj,
+            arm_obj,
+            bone_name,
+            tail_edge_key
+        )
+
         return_to_mesh(context, mesh_obj)
 
         self.report(
             {'INFO'},
-            "Bone generated successfully"
+            f"Created {bone_name}"
         )
 
         return {'FINISHED'}
 
 
 # --------------------------------------------------
-# OPERATOR 2: Extend Bone Chain
+# OPERATOR 2: EXTEND BONE CHAIN
 # --------------------------------------------------
 
 class OBJECT_OT_extend_edge_bone(bpy.types.Operator):
 
     bl_idname = "object.extend_edge_bone"
     bl_label = "Extend Bone Chain"
-    bl_description = "Extend the latest bone to the active mesh edge"
+    bl_description = "Extend the latest bone and weight the next face"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
     def poll(cls, context):
-
         obj = context.active_object
 
         return (
@@ -400,37 +522,46 @@ class OBJECT_OT_extend_edge_bone(bpy.types.Operator):
 
         mesh_obj = context.active_object
 
-        # Find existing armature
-        armature_obj = get_armature(mesh_obj)
+        arm_obj = get_armature(mesh_obj)
 
-        if armature_obj is None:
+        if arm_obj is None:
             self.report(
                 {'ERROR'},
                 "Generate the first bone before extending"
             )
             return {'CANCELLED'}
 
-        # Find latest bone
-        latest_name = armature_obj.get("edge_bone_latest")
+        latest_name = mesh_obj.get(
+            "edge_bone_latest",
+            arm_obj.get("edge_bone_latest")
+        )
 
         if not latest_name:
             self.report(
                 {'ERROR'},
-                "No previous bone was found"
+                "No previous bone found"
             )
             return {'CANCELLED'}
 
-        # Get selected edge
+        if arm_obj.data.bones.get(latest_name) is None:
+            self.report(
+                {'ERROR'},
+                "Previous bone no longer exists"
+            )
+            return {'CANCELLED'}
+
         bm = bmesh.from_edit_mesh(mesh_obj.data)
 
+        bm.verts.index_update()
+
         selected_edges = [
-            edge for edge in bm.edges if edge.select
+            e for e in bm.edges if e.select
         ]
 
         if len(selected_edges) != 1:
             self.report(
                 {'ERROR'},
-                "Select exactly one edge to extend the chain"
+                "Select exactly one edge"
             )
             return {'CANCELLED'}
 
@@ -446,78 +577,109 @@ class OBJECT_OT_extend_edge_bone(bpy.types.Operator):
             )
             return {'CANCELLED'}
 
-        # Calculate new tail position
-        tail_world = mesh_obj.matrix_world @ get_edge_midpoint(
-            active_edge
-        )
+        auto_weights = context.scene.edge_bone_auto_weights
 
-        # Leave mesh Edit Mode
-        bpy.ops.object.mode_set(mode='OBJECT')
+        vertex_indices = []
 
-        # Convert new tail to armature local coordinates
-        inverse_matrix = armature_obj.matrix_world.inverted_safe()
+        if auto_weights:
 
-        tail = inverse_matrix @ tail_world
-
-        # Activate armature
-        activate_armature(context, armature_obj)
-
-        # Find previous bone
-        previous_bone = armature_obj.data.edit_bones.get(
-            latest_name
-        )
-
-        if previous_bone is None:
-
-            bpy.ops.object.mode_set(mode='OBJECT')
-
-            return_to_mesh(context, mesh_obj)
-
-            self.report(
-                {'ERROR'},
-                "The latest bone no longer exists"
+            previous_edge_key = mesh_obj.get(
+                "edge_bone_tail_edge"
             )
 
-            return {'CANCELLED'}
+            previous_edge = find_edge_by_key(
+                bm,
+                previous_edge_key
+            )
 
-        # New bone head starts at previous bone tail
-        head = previous_bone.tail.copy()
+            if previous_edge is None:
+                self.report(
+                    {'ERROR'},
+                    "Previous tail edge not found. Generate a new bone."
+                )
+                return {'CANCELLED'}
+
+            target_face = find_shared_face(
+                previous_edge,
+                active_edge
+            )
+
+            if target_face is None:
+                self.report(
+                    {'ERROR'},
+                    "The new edge must share a face with the previous tail edge"
+                )
+                return {'CANCELLED'}
+
+            vertex_indices = [
+                v.index for v in target_face.verts
+            ]
+
+        new_tail_key = get_edge_key(active_edge)
+
+        tail_world = (
+            mesh_obj.matrix_world @ get_edge_midpoint(active_edge)
+        )
+
+        inverse = arm_obj.matrix_world.inverted_safe()
+        tail = inverse @ tail_world
+
+        # Validate the length before changing modes.
+        previous_bone = arm_obj.data.bones[latest_name]
+        head = previous_bone.tail_local.copy()
 
         if (tail - head).length < 0.0001:
-
-            bpy.ops.object.mode_set(mode='OBJECT')
-
-            return_to_mesh(context, mesh_obj)
-
             self.report(
                 {'ERROR'},
-                "New edge is too close to the previous bone tip"
+                "New edge is too close to previous bone tip"
             )
-
             return {'CANCELLED'}
 
-        # Create connected child bone
-        new_bone = create_bone(
-            armature_obj,
-            head,
-            tail,
-            parent=previous_bone
-        )
-
-        latest_name = new_bone.name
-
-        # Finish armature editing
+        # Leave mesh Edit Mode.
         bpy.ops.object.mode_set(mode='OBJECT')
 
-        # Update latest bone reference
-        armature_obj["edge_bone_latest"] = latest_name
+        activate_armature(context, arm_obj)
 
-        # Return to mesh Edit Mode
+        previous_edit_bone = (
+            arm_obj.data.edit_bones.get(latest_name)
+        )
+
+        new_bone = create_bone(
+            arm_obj,
+            previous_edit_bone.tail.copy(),
+            tail,
+            parent=previous_edit_bone
+        )
+
+        bone_name = new_bone.name
+
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+        if auto_weights:
+
+            assign_face_weights(
+                mesh_obj,
+                bone_name,
+                vertex_indices
+            )
+
+            ensure_armature_modifier(
+                mesh_obj,
+                arm_obj
+            )
+
+        save_latest_bone(
+            mesh_obj,
+            arm_obj,
+            bone_name,
+            new_tail_key
+        )
+
         return_to_mesh(context, mesh_obj)
 
         self.report(
             {'INFO'},
-            "Bone chain extended successfully"
+            f"Extended chain with {bone_name}"
         )
 
         return {'FINISHED'}
@@ -2419,22 +2581,24 @@ class VIEW3D_PT_knockout_panel(bpy.types.Panel):
         row2.operator("object.tag_as_cutter", icon='FONT_DATA')
 
 
-class VIEW3D_PT_edge_bone_panel(bpy.types.Panel):
+class CARTONCAD_PT_edge_bone_panel(bpy.types.Panel):
 
     bl_label = "Edge to Bone"
-    bl_idname = "VIEW3D_PT_edge_bone_panel"
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
+    bl_idname = "CARTONCAD_PT_edge_bone_panel"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
     bl_category = "Carton CAD"
     bl_options = {'DEFAULT_CLOSED'}
 
     def draw(self, context):
 
         layout = self.layout
+        scene = context.scene
 
-        obj = context.active_object
-
-        layout.label(text="Bone Generation")
+        layout.label(
+            text="Bone Generation",
+            icon='ARMATURE_DATA'
+        )
 
         layout.separator()
 
@@ -2457,6 +2621,36 @@ class VIEW3D_PT_edge_bone_panel(bpy.types.Panel):
             text="Extend Bone Chain",
             icon='CONSTRAINT_BONE'
         )
+
+        layout.separator()
+
+        layout.prop(
+            scene,
+            "edge_bone_auto_weights",
+            text="Auto Assign Face Weights"
+        )
+
+        layout.separator()
+
+        obj = context.active_object
+
+        if obj and obj.type == 'MESH':
+
+            arm_obj = get_armature(obj)
+
+            if arm_obj:
+                layout.label(
+                    text=f"Armature: {arm_obj.name}",
+                    icon='CHECKMARK'
+                )
+
+                latest = obj.get(
+                    "edge_bone_latest",
+                    arm_obj.get("edge_bone_latest", "")
+                )
+
+                if latest:
+                    layout.label(text=f"Latest: {latest}")
 
 
 
@@ -2642,7 +2836,7 @@ classes = [
     CARTON_OT_mirror_to_cursor,
     OBJECT_OT_generate_edge_bone,
     OBJECT_OT_extend_edge_bone,
-    VIEW3D_PT_edge_bone_panel,
+    CARTONCAD_PT_edge_bone_panel,
     
     
     
@@ -2658,7 +2852,16 @@ def register():
     bpy.types.Scene.knockout_props = bpy.props.PointerProperty(type=KnockoutProperties)
     bpy.types.Scene.dpi_scaler_props = bpy.props.PointerProperty(type=DPIScalerProperties)
     bpy.types.Scene.carton_cad_mirror_props = PointerProperty(type=CartonCADMirrorProperties)
-
+    
+    bpy.types.Scene.edge_bone_auto_weights = BoolProperty(
+        name="Auto Assign Face Weights",
+        description=(
+            "Assign weight 1.0 to the vertices "
+            "of the face associated with each bone"
+        ),
+        default=True
+    )
+    
     wm = bpy.context.window_manager
     kc = wm.keyconfigs.addon
     if kc:
@@ -2678,6 +2881,8 @@ def unregister():
     del bpy.types.Scene.knockout_props
     del bpy.types.Scene.dpi_scaler_props
     del bpy.types.Scene.carton_cad_mirror_props
+    
+    del bpy.types.Scene.edge_bone_auto_weights
 
     wm = bpy.context.window_manager
     kc = wm.keyconfigs.addon
