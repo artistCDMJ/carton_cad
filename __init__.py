@@ -684,6 +684,39 @@ class OBJECT_OT_extend_edge_bone(bpy.types.Operator):
 
         return {'FINISHED'}
 
+#______________________ Remove from Vert Groups
+
+class OBJECT_OT_clear_selected_vertices_from_groups(bpy.types.Operator):
+    bl_idname = "object.clear_selected_vertices_from_groups"
+    bl_label = "Clear Selected Vertices From All Groups"
+    bl_description = "Remove selected mesh vertices from every vertex group"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return (
+            obj is not None
+            and obj.type == 'MESH'
+            and obj.mode == 'EDIT'
+        )
+
+    def execute(self, context):
+        # The mesh is already in Edit Mode.
+        # Remove selected vertices from all vertex groups.
+        bpy.ops.object.vertex_group_remove_from(
+            use_all_groups=True
+        )
+
+        self.report(
+            {'INFO'},
+            "Selected vertices removed from all vertex groups"
+        )
+
+        return {'FINISHED'}
+
+        self.report({'WARNING'}, "Could not remove vertex assignments")
+        return {'CANCELLED'}
 
 
 
@@ -2651,6 +2684,13 @@ class CARTONCAD_PT_edge_bone_panel(bpy.types.Panel):
 
                 if latest:
                     layout.label(text=f"Latest: {latest}")
+            
+            layout.separator()
+
+            layout.operator(
+                "object.clear_selected_vertices_from_groups",
+                icon='GROUP_VERTEX'
+            )
 
 
 
@@ -2837,6 +2877,7 @@ classes = [
     OBJECT_OT_generate_edge_bone,
     OBJECT_OT_extend_edge_bone,
     CARTONCAD_PT_edge_bone_panel,
+    OBJECT_OT_clear_selected_vertices_from_groups,
     
     
     
