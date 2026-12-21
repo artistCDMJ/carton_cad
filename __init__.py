@@ -366,7 +366,7 @@ class VIEW3D_OT_large_edge_lengths(bpy.types.Operator):
         )
 
     @staticmethod
-    def draw_measurements(obj, region, rv3d, font_color):
+    def draw_measurements(obj, region, rv3d, font_color, font_size):
 
         if obj is None or obj.mode != 'EDIT':
             return
@@ -376,7 +376,7 @@ class VIEW3D_OT_large_edge_lengths(bpy.types.Operator):
         font_id = 0
 
         # Larger font size
-        blf.size(font_id, 28)
+        blf.size(font_id, font_size)
 
         # Apply user-selected font color
         blf.color(font_id, *font_color)
@@ -450,7 +450,8 @@ class VIEW3D_OT_large_edge_lengths(bpy.types.Operator):
             self._obj,
             self._region,
             self._rv3d,
-            self._scene.edge_measure_color
+            self._scene.edge_measure_color,
+            self._scene.edge_measure_font_size
         )
 
     def modal(self, context, event):
@@ -2647,6 +2648,16 @@ class VIEW3D_PT_carton_creation(Panel):
             "edge_measure_color",
             text=""
         )
+        row = col.row(align=True)
+
+        row.scale_x = 0.50
+        row.scale_y = 1.25
+        row.prop(
+            context.scene,
+            "edge_measure_font_size",
+            text="Font Size",
+            slider=True
+        )
        
 
         row = col.row(align=True)
@@ -3174,6 +3185,13 @@ def register():
         max=1.0,
         default=(1.0, 0.65, 0.05, 1.0)
     )
+    bpy.types.Scene.edge_measure_font_size = IntProperty(
+        name="Font Size",
+        description="Adjust edge measurement text size",
+        default=28,
+        min=10,
+        max=72
+    )
 
     
     wm = bpy.context.window_manager
@@ -3198,6 +3216,7 @@ def unregister():
     
     del bpy.types.Scene.edge_bone_auto_weights
     del bpy.types.Scene.edge_measure_color
+    del bpy.types.Scene.edge_measure_font_size
 
     wm = bpy.context.window_manager
     kc = wm.keyconfigs.addon
