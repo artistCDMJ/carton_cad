@@ -3,7 +3,10 @@ import bpy
 from string import Template
 from mathutils import Vector
 import bmesh
+import blf
 
+from bpy_extras import view3d_utils
+from bpy.props import FloatVectorProperty
 from bpy.types import Panel, Operator, PropertyGroup
 from bpy.props import FloatProperty, PointerProperty, EnumProperty, IntProperty, BoolProperty
 
@@ -33,7 +36,7 @@ from bpy.props import FloatProperty, PointerProperty, EnumProperty, IntProperty,
 
 bl_info = {"name": "Carton CAD Helper",
            "author": "CDMJ",
-           "version": (3, 51, 0),
+           "version": (3, 52, 0),
            "blender": (4, 5, 1),
            "location": "N-Panel > Carton CAD",
            "description": "CDMJ In-House Carton PreViz Helper Tool",
@@ -338,6 +341,188 @@ def save_latest_bone(mesh_obj, arm_obj, bone_name, edge_key):
     # Keep the earlier addon's latest-bone property too.
     arm_obj["edge_bone_latest"] = bone_name
 
+#---------------------------------------------------
+# OPERATORS FOR MEASUREMENT DISPLAY
+#---------------------------------------------------
+
+class VIEW3D_OT_large_edge_lengths(bpy.types.Operator):
+
+    bl_idname = "view3d.large_edge_lengths"
+    bl_label = "Large Edge Measurements"
+    bl_description = "Display selected edge lengths in a larger font"
+
+    _handle = None
+    _running_instance = None
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+
+        return (
+            obj is not None
+            and obj.type == 'MESH'
+            and obj.mode == 'EDIT'
+            and context.area.type == 'VIEW_3D'
+        )
+
+    @staticmethod
+    def draw_measurements(obj, region, rv3d, font_color):
+
+        if obj is None or obj.mode != 'EDIT':
+            return
+
+        bm = bmesh.from_edit_mesh(obj.data)
+
+        font_id = 0
+
+        # Larger font size
+        blf.size(font_id, 28)
+
+        # Apply user-selected font color
+        blf.color(font_id, *font_color)
+
+        for edge in bm.edges:
+
+            if not edge.select:
+                continue
+
+            # Convert edge vertices into world coordinates
+            v1 = obj.matrix_world @ edge.verts[0].co
+            v2 = obj.matrix_world @ edge.verts[1].co
+
+            # Calculate world-space edge length
+            length = (v2 - v1).length
+
+            # Read Blender scene units
+            units = bpy.context.scene.unit_settings
+
+            # Convert Blender units to scene measurement units
+            scaled_length = length * units.scale_length
+
+            # Format measurement according to scene unit system
+            if units.system == 'NONE':
+                text = f"{length:.3f}"
+            else:
+                text = bpy.utils.units.to_string(
+                    units.system,
+                    'LENGTH',
+                    scaled_length,
+                    precision=3,
+                    split_unit=False
+                )
+
+            # Find edge midpoint
+            midpoint = (v1 + v2) / 2
+
+            # Convert 3D position to screen position
+            screen_pos = view3d_utils.location_3d_to_region_2d(
+                region,
+                rv3d,
+                midpoint
+            )
+
+            if screen_pos is None:
+                continue
+
+            # Measurement text
+            #text = f"{length:.3f}"
+
+            # Center text over edge midpoint
+            text_width, text_height = blf.dimensions(
+                font_id, text
+            )
+
+            x = screen_pos.x - text_width / 2
+            y = screen_pos.y - text_height / 2
+
+            blf.position(font_id, x, y, 0)
+            blf.draw(font_id, text)
+
+    def draw_callback(self):
+
+        if self._obj is None:
+            return
+
+        if self._obj.mode != 'EDIT':
+            return
+
+        self.draw_measurements(
+            self._obj,
+            self._region,
+            self._rv3d,
+            self._scene.edge_measure_color
+        )
+
+    def modal(self, context, event):
+
+        if event.type == 'ESC':
+            self.cancel(context)
+            return {'CANCELLED'}
+
+        context.area.tag_redraw()
+
+        return {'PASS_THROUGH'}
+
+    def invoke(self, context, event):
+
+        self._obj = context.active_object
+        self._region = context.region
+        self._rv3d = context.region_data
+        self._area = context.area
+        self._scene = context.scene
+
+        self._handle = (
+            bpy.types.SpaceView3D.draw_handler_add(
+                self.draw_callback,
+                (),
+                'WINDOW',
+                'POST_PIXEL'
+            )
+        )
+
+        VIEW3D_OT_large_edge_lengths._running_instance = self
+
+        context.window_manager.modal_handler_add(self)
+
+        return {'RUNNING_MODAL'}
+
+    def cancel(self, context):
+
+        if self._handle is not None:
+
+            bpy.types.SpaceView3D.draw_handler_remove(
+                self._handle,
+                'WINDOW'
+            )
+
+            self._handle = None
+
+        VIEW3D_OT_large_edge_lengths._running_instance = None
+
+        if self._area:
+            self._area.tag_redraw()
+
+class VIEW3D_OT_toggle_edge_measurements(bpy.types.Operator):
+
+    bl_idname = "view3d.toggle_edge_measurements"
+    bl_label = "Toggle Edge Measurements"
+
+    def execute(self, context):
+
+        running = (
+            VIEW3D_OT_large_edge_lengths._running_instance
+        )
+
+        if running is not None:
+
+            running.cancel(context)
+
+            return {'FINISHED'}
+
+        #bpy.ops.view3d.large_edge_measurements('INVOKE_DEFAULT')
+        bpy.ops.view3d.large_edge_lengths('INVOKE_DEFAULT')
+
+        return {'FINISHED'}
 
 # --------------------------------------------------
 # OPERATOR 1: GENERATE BONE
@@ -719,6 +904,69 @@ class OBJECT_OT_clear_selected_vertices_from_groups(bpy.types.Operator):
         return {'CANCELLED'}
 
 
+#______________________Bounding Box
+
+
+import bpy
+from mathutils import Vector
+
+
+class D2P_OT_CreateBoundingBox(bpy.types.Operator):
+    """Create a cube matching the active object's bounding box"""
+
+    bl_idname = "d2p.create_bounding_box"
+    bl_label = "Create Bounding Box"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return obj is not None and obj.type in {
+            'MESH', 'CURVE', 'SURFACE', 'FONT'
+        }
+
+    def execute(self, context):
+
+        obj = context.active_object
+
+        # Get the eight bounding box corners in world space
+        corners = [
+            obj.matrix_world @ Vector(corner)
+            for corner in obj.bound_box
+        ]
+
+        # Calculate world-space minimum and maximum
+        min_corner = Vector((
+            min(v.x for v in corners),
+            min(v.y for v in corners),
+            min(v.z for v in corners)
+        ))
+
+        max_corner = Vector((
+            max(v.x for v in corners),
+            max(v.y for v in corners),
+            max(v.z for v in corners)
+        ))
+
+        # Calculate dimensions and center
+        dimensions = max_corner - min_corner
+        center = (min_corner + max_corner) / 2
+
+        # Create cube mesh
+        bpy.ops.mesh.primitive_cube_add(
+            size=1,
+            location=center
+        )
+
+        cube = context.object
+
+        # Set cube dimensions
+        cube.dimensions = dimensions
+
+        # Name the new object
+        cube.name = obj.name + "_Bounds"
+
+        return {'FINISHED'}
 
 
 #_______________________Operator Type
@@ -2380,20 +2628,26 @@ class VIEW3D_PT_carton_creation(Panel):
 
         
 
-        row2 = row.split(align=True)
-        row2.scale_x = 0.50
-        row2.scale_y = 1.25
-        # row2.operator("render.render")
+        
+        #------------------------------------------------------------------------------NEW MEASURE PANEL PART
+        col = box.column(align=True)
+        row = col.row(align=True)
 
-        if bpy.context.space_data.overlay.show_extra_edge_length == False:
-
-            row2.operator("mesh.toggle_edge",
-                          text="Edge Length",
-                          icon='HIDE_OFF')
-        else:
-            row2.operator("mesh.toggle_edge",
-                          text="Edge Length",
-                          icon='HIDE_ON')
+        row.scale_x = 0.50
+        row.scale_y = 1.25
+        
+        row.operator(
+            "view3d.toggle_edge_measurements",
+            text="Toggle Measurements",
+            icon='HIDE_OFF'
+        )
+        
+        row.prop(
+            scene,
+            "edge_measure_color",
+            text=""
+        )
+       
 
         row = col.row(align=True)
         row = layout.row()
@@ -2691,7 +2945,11 @@ class CARTONCAD_PT_edge_bone_panel(bpy.types.Panel):
                 "object.clear_selected_vertices_from_groups",
                 icon='GROUP_VERTEX'
             )
-
+            layout.operator(
+                "d2p.create_bounding_box",
+                text="Create Bounding Box",
+                icon='CUBE'
+            )
 
 
 
@@ -2878,6 +3136,11 @@ classes = [
     OBJECT_OT_extend_edge_bone,
     CARTONCAD_PT_edge_bone_panel,
     OBJECT_OT_clear_selected_vertices_from_groups,
+    D2P_OT_CreateBoundingBox,
+    VIEW3D_OT_toggle_edge_measurements,
+    VIEW3D_OT_large_edge_lengths,
+    
+    
     
     
     
@@ -2902,6 +3165,16 @@ def register():
         ),
         default=True
     )
+    bpy.types.Scene.edge_measure_color = FloatVectorProperty(
+        name="Font Color",
+        description="Color of edge measurement text",
+        subtype='COLOR',
+        size=4,
+        min=0.0,
+        max=1.0,
+        default=(1.0, 0.65, 0.05, 1.0)
+    )
+
     
     wm = bpy.context.window_manager
     kc = wm.keyconfigs.addon
@@ -2924,6 +3197,7 @@ def unregister():
     del bpy.types.Scene.carton_cad_mirror_props
     
     del bpy.types.Scene.edge_bone_auto_weights
+    del bpy.types.Scene.edge_measure_color
 
     wm = bpy.context.window_manager
     kc = wm.keyconfigs.addon
