@@ -460,7 +460,14 @@ class VIEW3D_OT_large_edge_lengths(bpy.types.Operator):
             self.cancel(context)
             return {'CANCELLED'}
 
-        context.area.tag_redraw()
+        # Check whether the original area still exists
+        if self._area is not None:
+
+            try:
+                self._area.tag_redraw()
+
+            except ReferenceError:
+                self._area = None
 
         return {'PASS_THROUGH'}
 
@@ -507,6 +514,7 @@ class VIEW3D_OT_toggle_edge_measurements(bpy.types.Operator):
 
     bl_idname = "view3d.toggle_edge_measurements"
     bl_label = "Toggle Edge Measurements"
+    bl_description = "Toggle Measurements in principal 3DView ONLY"
 
     def execute(self, context):
 
