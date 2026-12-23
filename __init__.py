@@ -2,6 +2,7 @@
 import bpy
 from string import Template
 from mathutils import Vector
+from mathutils.geometry import intersect_line_line
 import bmesh
 import blf
 
@@ -9,6 +10,7 @@ from bpy_extras import view3d_utils
 from bpy.props import FloatVectorProperty
 from bpy.types import Panel, Operator, PropertyGroup
 from bpy.props import FloatProperty, PointerProperty, EnumProperty, IntProperty, BoolProperty
+
 
 # -*- coding: utf8 -*-
 # python
@@ -73,7 +75,18 @@ class CartonCADMirrorProperties(PropertyGroup):
         ],
         default='X'
     )
-    
+#-------------------------------------
+#Boolean Ngon Brush Length
+#-------------------------------------
+class CartonBrushProperties(bpy.types.PropertyGroup):
+
+    extrude_distance: bpy.props.FloatProperty(
+        name="Thickness",
+        description="Total thickness of the Boolean brush",
+        default=2.0,
+        min=0.001,
+        unit='LENGTH'
+    )    
 ##____________________DPI_CORRECTION
 # ---------- Property Group ----------
 class DPIScalerProperties(bpy.types.PropertyGroup):
@@ -341,6 +354,294 @@ def save_latest_bone(mesh_obj, arm_obj, bone_name, edge_key):
     # Keep the earlier addon's latest-bone property too.
     arm_obj["edge_bone_latest"] = bone_name
 
+#----------------------------------------------------
+# OPERATOR: Ngon Brush from Curve or Mesh Shape
+#----------------------------------------------------
+class MESH_OT_ngon_brush(bpy.types.Operator):
+    bl_idname = "mesh.ngon_brush"
+    bl_label = "Create Solid Ngon Brush"
+    bl_description = "Create an Ngon and extrude it equally around Z"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    '''extrude_distance: bpy.props.FloatProperty(
+        name="Thickness",
+        description="Total thickness of the resulting solid",
+        default=2.0,
+        min=0.001,
+        unit='LENGTH'
+    )'''
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+
+        if obj is None:
+            return False
+
+        # Mesh must be in Edit Mode
+        if obj.type == 'MESH':
+            return obj.mode == 'EDIT'
+
+        # Curve must be in Object Mode
+        if obj.type == 'CURVE':
+            return obj.mode == 'OBJECT'
+
+        return False
+
+    def execute(self, context):
+
+        obj = context.active_object
+        
+        distance = context.scene.carton_brush.extrude_distance
+
+        # -------------------------------------------------
+        # CURVE PROCESSING
+        # -------------------------------------------------
+
+        if obj.type == 'CURVE':
+
+            # Close all curve splines
+            for spline in obj.data.splines:
+                spline.use_cyclic_u = True
+
+            # Convert Curve to Mesh
+            bpy.ops.object.convert(target='MESH')
+
+            obj = context.view_layer.objects.active
+
+            # Enter Edit Mode
+            bpy.ops.object.mode_set(mode='EDIT')
+
+            # Select all converted curve geometry
+            bpy.ops.mesh.select_all(action='SELECT')
+
+        # -------------------------------------------------
+        # MESH PROCESSING
+        # -------------------------------------------------
+
+        bm = bmesh.from_edit_mesh(obj.data)
+
+        # Get selected vertices
+        selected_verts = [
+            v for v in bm.verts if v.select
+        ]
+
+        if len(selected_verts) < 3:
+            self.report(
+                {'WARNING'},
+                "Select at least three vertices"
+            )
+            return {'CANCELLED'}
+
+        # Remember existing faces
+        original_faces = set(bm.faces)
+
+        # Create Ngon
+        bmesh.ops.contextual_create(
+            bm,
+            geom=selected_verts
+        )
+
+        # Identify newly created face
+        new_faces = [
+            f for f in bm.faces
+            if f not in original_faces
+        ]
+
+        if len(new_faces) != 1:
+            self.report(
+                {'WARNING'},
+                "Could not create a single Ngon"
+            )
+            return {'CANCELLED'}
+
+        ngon = new_faces[0]
+
+        # -------------------------------------------------
+        # EXTRUSION
+        # -------------------------------------------------
+
+        # Move Ngon upward by half the thickness
+        bmesh.ops.translate(
+            bm,
+            verts=list(ngon.verts),
+            vec=(0, 0, distance / 2)
+        )
+
+        # Extrude Ngon downward
+        result = bmesh.ops.extrude_face_region(
+            bm,
+            geom=[ngon]
+        )
+
+        extruded_verts = [
+            elem for elem in result["geom"]
+            if isinstance(elem, bmesh.types.BMVert)
+        ]
+
+        # Move extruded geometry downward
+        bmesh.ops.translate(
+            bm,
+            verts=extruded_verts,
+            vec=(0, 0, -distance)
+        )
+
+        # Recalculate normals
+        solid_faces = [ngon] + [
+            elem for elem in result["geom"]
+            if isinstance(elem, bmesh.types.BMFace)
+        ]
+
+        bmesh.ops.recalc_face_normals(
+            bm,
+            faces=list(set(solid_faces))
+        )
+
+        # Update mesh
+        bmesh.update_edit_mesh(obj.data)
+
+        # Return to Object Mode
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+        return {'FINISHED'}
+
+
+
+#---------------------------------------------------
+# UPDATE INCLUDE REVERSE BEVEL OPERATOR
+#---------------------------------------------------
+class MESH_OT_reverse_vertex_bevel(bpy.types.Operator):
+
+    bl_idname = "mesh.reverse_vertex_bevel"
+    bl_label = "Reverse Vertex Bevel"
+    bl_description = "Restore a single-segment beveled corner"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+
+        obj = context.edit_object
+
+        if not obj or obj.type != 'MESH':
+            self.report({'ERROR'}, "Mesh Edit Mode required")
+            return {'CANCELLED'}
+
+        bm = bmesh.from_edit_mesh(obj.data)
+
+        # Collect selected bevel edges
+        selected_edges = [
+            edge for edge in bm.edges if edge.select
+        ]
+
+        if not selected_edges:
+            self.report(
+                {'WARNING'},
+                "Select the edge connecting the bevel vertices"
+            )
+            return {'CANCELLED'}
+
+        success = 0
+        skipped = 0
+
+        for bevel_edge in selected_edges:
+
+            if not bevel_edge.is_valid:
+                continue
+
+            v1, v2 = bevel_edge.verts
+
+            # Find the original edge continuing from
+            # each end of the bevel edge.
+            edges1 = [
+                edge for edge in v1.link_edges
+                if edge != bevel_edge
+            ]
+
+            edges2 = [
+                edge for edge in v2.link_edges
+                if edge != bevel_edge
+            ]
+
+            # We expect exactly one continuing edge
+            # at each bevel endpoint.
+            if len(edges1) != 1 or len(edges2) != 1:
+                skipped += 1
+                continue
+
+            # Get the neighboring vertices
+            n1 = edges1[0].other_vert(v1)
+            n2 = edges2[0].other_vert(v2)
+
+            # Calculate the intersection of the two
+            # original straight edges.
+            intersection = intersect_line_line(
+                v1.co,
+                n1.co,
+                v2.co,
+                n2.co
+            )
+
+            if intersection is None:
+                skipped += 1
+                continue
+
+            p1, p2 = intersection
+
+            # The two lines must actually intersect,
+            # rather than simply being skew in 3D.
+            scale = max(
+                obj.dimensions.length,
+                1.0
+            )
+
+            tolerance = scale * 0.00001
+
+            if (p1 - p2).length > tolerance:
+                skipped += 1
+                continue
+
+            # Use the midpoint of the calculated
+            # intersection.
+            merge_position = (p1 + p2) * 0.5
+
+            # Merge the two bevel vertices into
+            # one vertex at the original corner.
+            bmesh.ops.pointmerge(
+                bm,
+                verts=[v1, v2],
+                merge_co=merge_position
+            )
+
+            success += 1
+
+        # Update the edit mesh
+        bmesh.update_edit_mesh(
+            obj.data,
+            loop_triangles=True,
+            destructive=True
+        )
+
+        if success == 0:
+            self.report(
+                {'WARNING'},
+                "No suitable bevel corners found"
+            )
+            return {'CANCELLED'}
+
+        message = f"Restored {success} corner(s)"
+
+        if skipped:
+            message += f", skipped {skipped}"
+
+        self.report({'INFO'}, message)
+
+        return {'FINISHED'}
+
+
+def menu_func(self, context):
+    self.layout.operator(
+        MESH_OT_reverse_vertex_bevel.bl_idname,
+        icon='LOOP_BACK'
+    )
 #---------------------------------------------------
 # OPERATORS FOR MEASUREMENT DISPLAY
 #---------------------------------------------------
@@ -659,6 +960,8 @@ class OBJECT_OT_generate_edge_bone(bpy.types.Operator):
         bone_name = bone.name
 
         bpy.ops.object.mode_set(mode='OBJECT')
+        
+        bpy.context.object.data.show_names = True
 
         # Assign weights after leaving Edit Mode.
         if auto_weights:
@@ -846,6 +1149,8 @@ class OBJECT_OT_extend_edge_bone(bpy.types.Operator):
         )
 
         bone_name = new_bone.name
+        
+        bpy.context.object.data.show_names = True
 
         bpy.ops.object.mode_set(mode='OBJECT')
 
@@ -2806,6 +3111,9 @@ class VIEW3D_PT_carton_creation(Panel):
         # row2.operator("render.render")
         row2.operator("mesh.vertex_bevel_custom",
                       icon='MOD_BEVEL')
+        row2.operator("mesh.reverse_vertex_bevel",
+                      icon='FULLSCREEN_ENTER')
+                      
                       
 # Mirror to Line CAD imitation
 class VIEW3D_PT_mirror_panel(Panel):
@@ -2885,6 +3193,18 @@ class VIEW3D_PT_knockout_panel(bpy.types.Panel):
         row2.scale_x = 0.50
         row2.scale_y = 1.25
         row2.operator("object.tag_as_cutter", icon='FONT_DATA')
+        
+        row = layout.row()
+        row = col.row(align=True)
+        row3 = row.split(align=True)
+        row3.scale_x = 0.50
+        row3.scale_y = 1.25
+        props = context.scene.carton_brush
+
+        row3.prop(props, "extrude_distance")
+        row3.operator("mesh.ngon_brush",
+                    text="Shape to Cutter",
+                    icon="EXTENSION")
 
 
 class CARTONCAD_PT_edge_bone_panel(bpy.types.Panel):
@@ -3158,8 +3478,9 @@ classes = [
     D2P_OT_CreateBoundingBox,
     VIEW3D_OT_toggle_edge_measurements,
     VIEW3D_OT_large_edge_lengths,
-    
-    
+    MESH_OT_ngon_brush,
+    MESH_OT_reverse_vertex_bevel,
+        
     
     
     
@@ -3170,7 +3491,7 @@ def register():
     for cls in classes:
         bpy.utils.register_class(cls)
     
-
+    bpy.types.VIEW3D_MT_edit_mesh_edges.append(menu_func)
     bpy.types.Scene.sel_props = PointerProperty(type=SELProperties)
     bpy.types.Scene.knockout_props = bpy.props.PointerProperty(type=KnockoutProperties)
     bpy.types.Scene.dpi_scaler_props = bpy.props.PointerProperty(type=DPIScalerProperties)
@@ -3200,6 +3521,11 @@ def register():
         min=10,
         max=72
     )
+    bpy.utils.register_class(CartonBrushProperties)
+
+    bpy.types.Scene.carton_brush = bpy.props.PointerProperty(
+        type=CartonBrushProperties
+    )
 
     
     wm = bpy.context.window_manager
@@ -3214,6 +3540,11 @@ def register():
 
 
 def unregister():
+    
+    bpy.types.VIEW3D_MT_edit_mesh_edges.remove(menu_func)
+    
+    bpy.utils.unregister_class(CartonBrushProperties)
+    
     for cls in classes:
         bpy.utils.unregister_class(cls)
     
