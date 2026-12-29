@@ -230,6 +230,7 @@ def get_edge_key(edge):
     return sorted([v.index for v in edge.verts])
 
 
+
 def find_edge_by_key(bm, key):
     """Find an edge using its saved vertex indices."""
 
@@ -237,11 +238,22 @@ def find_edge_by_key(bm, key):
         return None
 
     for edge in bm.edges:
+
         if get_edge_key(edge) == list(key):
+
+            print(
+                "PREVIOUS EDGE FOUND:",
+                edge.index,
+                get_edge_key(edge),
+                "LINKED FACES:",
+                [f.index for f in edge.link_faces]
+            )
+
             return edge
 
-    return None
+    print("PREVIOUS EDGE NOT FOUND:", key)
 
+    return None
 
 def find_shared_face(edge_a, edge_b):
     """
